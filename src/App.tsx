@@ -45,6 +45,7 @@ import {
   getAllUsersList,
   getSchoolHolidays,
   subscribeSchoolHolidays,
+  bindUserBluetoothMac,
   DEFAULT_CONFIG
 } from './firebase';
 import { getOrGenerateBluetoothMac, getDeviceInfoLabel } from './utils/deviceMac';
@@ -53,7 +54,7 @@ import { compressImageBase64 } from './utils/imageUtils';
 import { RegisterModal } from './components/RegisterModal';
 import { EditProfileModal } from './components/EditProfileModal';
 import { AdminConfigModal } from './components/AdminConfigModal';
-import { AdminUsersModal } from './components/AdminUsersModal';
+import { AdminUsersView } from './components/AdminUsersView';
 import { AdminPinModal } from './components/AdminPinModal';
 import { AdminReports } from './components/AdminReports';
 import { Navigation } from './components/Navigation';
@@ -98,7 +99,7 @@ export default function App() {
   const [isInitializing, setIsInitializing] = useState(true);
 
   // Active view tab
-  const [currentTab, setCurrentTab] = useState<'teacher-dashboard' | 'home' | 'teacher-report' | 'admin-dashboard' | 'admin-summary' | 'admin-map' | 'admin-manual-clock'>('teacher-dashboard');
+  const [currentTab, setCurrentTab] = useState<'teacher-dashboard' | 'home' | 'teacher-report' | 'admin-dashboard' | 'admin-summary' | 'admin-map' | 'admin-manual-clock' | 'admin-users'>('teacher-dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   // Attendance user data (Teachers only)
@@ -132,7 +133,7 @@ export default function App() {
   const [registerModalOpen, setRegisterModalOpen] = useState(false);
   const [editProfileModalOpen, setEditProfileModalOpen] = useState(false);
   const [configModalOpen, setConfigModalOpen] = useState(false);
-  const [usersModalOpen, setUsersModalOpen] = useState(false);
+  const [usersRefreshTrigger, setUsersRefreshTrigger] = useState(0);
   const [holidaysModalOpen, setHolidaysModalOpen] = useState(false);
   const [deleteDataModalOpen, setDeleteDataModalOpen] = useState(false);
   const [leaveModalOpen, setLeaveModalOpen] = useState(false);
@@ -196,16 +197,25 @@ export default function App() {
           });
         }
 
-        // Restore logged in user session from sessionStorage if any
+        // Restore logged in user session from sessionStorage and sync latest status/MAC from Firestore
         const savedSession = sessionStorage.getItem('attendance_active_user');
         if (savedSession) {
           const parsed = JSON.parse(savedSession);
-          setCurrentUser(parsed);
-          if (parsed.role === 'admin') {
-            setCurrentTab('admin-dashboard');
+          const freshUser = await findUserByUsername(parsed.username || parsed.id).catch(() => null);
+          const activeUser = freshUser || parsed;
+
+          if (freshUser && (freshUser.status === 'INACTIVE' || freshUser.status === 'PENDING')) {
+            sessionStorage.removeItem('attendance_active_user');
+            setCurrentUser(null);
           } else {
-            fetchUserAttendance(parsed.id);
-            setCurrentTab('home');
+            setCurrentUser(activeUser);
+            sessionStorage.setItem('attendance_active_user', JSON.stringify(activeUser));
+            if (activeUser.role === 'admin') {
+              setCurrentTab('admin-dashboard');
+            } else {
+              fetchUserAttendance(activeUser.id);
+              setCurrentTab('home');
+            }
           }
         }
       } catch (err) {
@@ -405,11 +415,20 @@ export default function App() {
         return;
       }
 
-      const authenticatedUser = res.user;
+      const authenticatedUser: UserAccount = { ...res.user };
+      let newlyBoundMac = '';
+      let macBindWarning = '';
 
-      // Check / Bind Bluetooth MAC Address
-      if (!authenticatedUser.registeredMac) {
-        authenticatedUser.registeredMac = currentDeviceMac;
+      // Check / Bind Bluetooth MAC Address to Firestore on first login (or after Admin MAC reset)
+      if (authenticatedUser.role !== 'admin' && !authenticatedUser.registeredMac) {
+        const bindRes = await bindUserBluetoothMac(authenticatedUser.id, currentDeviceMac);
+        if (bindRes.ok) {
+          authenticatedUser.registeredMac = currentDeviceMac.trim().toUpperCase();
+          newlyBoundMac = authenticatedUser.registeredMac;
+        } else {
+          authenticatedUser.registeredMac = '';
+          macBindWarning = bindRes.message;
+        }
       }
 
       // Save or remove Remember Username
@@ -425,13 +444,14 @@ export default function App() {
       await Swal.fire({
         title: 'เข้าสู่ระบบสำเร็จ!',
         html: `
-          <div class="text-center text-xs text-slate-600 space-y-1">
+          <div class="text-center text-xs text-slate-600 space-y-1.5">
             <p class="font-bold text-slate-800 text-sm">ยินดีต้อนรับ คุณ ${authenticatedUser.fullname}</p>
             <p class="text-slate-500 text-[11px]">${authenticatedUser.position || 'ครูผู้สอน'} &bull; ${authenticatedUser.department || 'โรงเรียน'}</p>
+            ${newlyBoundMac ? `<p class="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1 mt-1">จดจำ Bluetooth MAC ใหม่จากเครื่องแล้ว: <span class="font-mono">${newlyBoundMac}</span></p>` : ''}
           </div>
         `,
         icon: 'success',
-        timer: 1500,
+        timer: newlyBoundMac ? 2200 : 1500,
         showConfirmButton: false
       });
 
@@ -440,6 +460,14 @@ export default function App() {
       } else {
         fetchUserAttendance(authenticatedUser.id);
         setCurrentTab('home');
+        if (macBindWarning) {
+          Swal.fire({
+            title: 'ไม่สามารถผูกอุปกรณ์นี้ได้',
+            text: `${macBindWarning} (คุณยังสามารถดูรายงานได้ แต่จะไม่สามารถลงเวลาจากเครื่องนี้ได้)`,
+            icon: 'warning',
+            confirmButtonColor: '#7C3AED'
+          });
+        }
       }
     } catch (err: unknown) {
       console.error('Login error:', err);
@@ -533,8 +561,25 @@ export default function App() {
       return;
     }
 
-    // 2. Validate Bluetooth MAC Address
-    if (currentUser.registeredMac && currentUser.registeredMac !== currentDeviceMac) {
+    // 2. Validate / Bind Bluetooth MAC Address
+    if (!currentUser.registeredMac) {
+      const bindRes = await bindUserBluetoothMac(currentUser.id, currentDeviceMac);
+      if (!bindRes.ok) {
+        Swal.fire({
+          title: 'ไม่อนุญาตให้ลงเวลา!',
+          text: bindRes.message,
+          icon: 'error',
+          confirmButtonColor: '#7C3AED'
+        });
+        return;
+      }
+      const updatedUser: UserAccount = {
+        ...currentUser,
+        registeredMac: currentDeviceMac.trim().toUpperCase()
+      };
+      setCurrentUser(updatedUser);
+      sessionStorage.setItem('attendance_active_user', JSON.stringify(updatedUser));
+    } else if (currentUser.registeredMac !== currentDeviceMac) {
       Swal.fire({
         title: 'ไม่อนุญาตให้ลงเวลา!',
         html: `
@@ -944,7 +989,6 @@ export default function App() {
         onOpenLeaveModal={handleLeaveRequest}
         onOpenOfficialModal={handleOfficialDutyRequest}
         onOpenConfigModal={() => setConfigModalOpen(true)}
-        onOpenUsersModal={() => setUsersModalOpen(true)}
         onOpenEditProfile={() => setEditProfileModalOpen(true)}
         onOpenHolidaysModal={() => setHolidaysModalOpen(true)}
         onOpenDeleteDataModal={() => setDeleteDataModalOpen(true)}
@@ -1124,10 +1168,14 @@ export default function App() {
             </button>
 
             <button
-              onClick={() => setUsersModalOpen(true)}
-              className="px-3 py-1.5 sm:px-3.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold whitespace-nowrap bg-slate-100 text-slate-700 hover:bg-purple-50 hover:text-[#7C3AED] transition-all flex items-center gap-1.5 sm:gap-2 cursor-pointer"
+              onClick={() => setCurrentTab('admin-users')}
+              className={`px-3 py-1.5 sm:px-3.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold whitespace-nowrap transition-all flex items-center gap-1.5 sm:gap-2 cursor-pointer ${
+                currentTab === 'admin-users'
+                  ? 'bg-gradient-to-r from-[#7C3AED] via-[#8B5CF6] to-[#A78BFA] text-white shadow-md shadow-purple-900/15'
+                  : 'bg-slate-100 text-slate-700 hover:bg-purple-50 hover:text-[#7C3AED]'
+              }`}
             >
-              <Users className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-[#8B5CF6]" />
+              <Users className={`w-3.5 h-3.5 sm:w-4 sm:h-4 ${currentTab === 'admin-users' ? 'text-white' : 'text-[#8B5CF6]'}`} />
               <span>จัดการสมาชิก/ครู</span>
             </button>
 
@@ -1200,7 +1248,7 @@ export default function App() {
                             Bluetooth MAC ที่ผูกไว้
                           </div>
                           <div className="font-mono font-bold text-purple-900 text-[11px] sm:text-xs truncate">
-                            {currentUser.registeredMac || currentDeviceMac}
+                            {currentUser.registeredMac || 'ยังไม่ได้ผูกอุปกรณ์ (รอจำเครื่อง)'}
                           </div>
                         </div>
                       </div>
@@ -1668,7 +1716,21 @@ export default function App() {
           )}
 
           {/* ADMIN MANAGEMENT DASHBOARD */}
-          {currentUser.role === 'admin' && (
+          {currentUser.role === 'admin' && currentTab === 'admin-users' && (
+            <AdminUsersView
+              onOpenRegister={() => setRegisterModalOpen(true)}
+              currentAdminUsername={currentUser?.username || 'admin'}
+              refreshTrigger={usersRefreshTrigger}
+              onUserUpdated={(updated) => {
+                if (updated.id === currentUser.id) {
+                  setCurrentUser(updated);
+                  sessionStorage.setItem('attendance_active_user', JSON.stringify(updated));
+                }
+              }}
+            />
+          )}
+
+          {currentUser.role === 'admin' && currentTab !== 'admin-users' && (
             <AdminReports
               user={currentUser}
               config={config}
@@ -1714,22 +1776,12 @@ export default function App() {
         />
       )}
 
-      {/* 3. Admin Users Modal */}
-      {usersModalOpen && (
-        <AdminUsersModal
-          isOpen={usersModalOpen}
-          onClose={() => setUsersModalOpen(false)}
-          onOpenRegister={() => setRegisterModalOpen(true)}
-          currentAdminUsername={currentUser?.username || 'admin'}
-        />
-      )}
-
-      {/* 4. Register Modal */}
+      {/* 3. Register Modal */}
       {registerModalOpen && (
         <RegisterModal
           isOpen={registerModalOpen}
           onClose={() => setRegisterModalOpen(false)}
-          onSuccess={() => {}}
+          onSuccess={() => setUsersRefreshTrigger((prev) => prev + 1)}
         />
       )}
 

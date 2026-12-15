@@ -37,7 +37,6 @@ interface NavigationProps {
   onOpenLeaveModal: () => void;
   onOpenOfficialModal: () => void;
   onOpenConfigModal: () => void;
-  onOpenUsersModal: () => void;
   onOpenEditProfile: () => void;
   onOpenHolidaysModal: () => void;
   onOpenDeleteDataModal?: () => void;
@@ -58,7 +57,6 @@ export const Navigation: React.FC<NavigationProps> = ({
   onOpenLeaveModal,
   onOpenOfficialModal,
   onOpenConfigModal,
-  onOpenUsersModal,
   onOpenEditProfile,
   onOpenHolidaysModal,
   onOpenDeleteDataModal,
@@ -116,7 +114,7 @@ export const Navigation: React.FC<NavigationProps> = ({
           icon: Users,
           onClick: () => {
             onCloseMobileMenu();
-            onOpenUsersModal();
+            onSelectTab('admin-users');
           }
         },
         {
@@ -488,12 +486,16 @@ export const Navigation: React.FC<NavigationProps> = ({
                 <li>
                   <button
                     onClick={() => {
+                      onSelectTab('admin-users');
                       onCloseMobileMenu();
-                      onOpenUsersModal();
                     }}
-                    className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-2xl text-xs font-bold text-slate-600 hover:bg-purple-50/60 hover:text-purple-700 hover:translate-x-1 transition-all cursor-pointer group"
+                    className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-2xl text-xs font-bold transition-all cursor-pointer group ${
+                      currentTab === 'admin-users'
+                        ? 'bg-gradient-to-r from-[#7C3AED] via-[#8B5CF6] to-[#A78BFA] text-white shadow-md shadow-purple-800/20'
+                        : 'text-slate-600 hover:bg-purple-50/60 hover:text-purple-700 hover:translate-x-1'
+                    }`}
                   >
-                    <Users className="w-4 h-4 text-[#8B5CF6] transition-transform group-hover:scale-110" />
+                    <Users className={`w-4 h-4 transition-transform group-hover:scale-110 ${currentTab === 'admin-users' ? 'text-white' : 'text-[#8B5CF6]'}`} />
                     <span>จัดการสมาชิก/ครู</span>
                   </button>
                 </li>
@@ -756,8 +758,10 @@ export const Navigation: React.FC<NavigationProps> = ({
             </button>
 
             <button
-              onClick={onOpenUsersModal}
-              className="flex-1 flex flex-col items-center py-1 text-slate-400 hover:text-purple-600 transition-all cursor-pointer"
+              onClick={() => onSelectTab('admin-users')}
+              className={`flex-1 flex flex-col items-center py-1 transition-all cursor-pointer ${
+                currentTab === 'admin-users' ? 'text-[#7C3AED] scale-105 font-bold' : 'text-slate-400 hover:text-purple-600'
+              }`}
             >
               <Users className="w-4 h-4 sm:w-5 sm:h-5 text-purple-600" />
               <span className="text-[9px] sm:text-[10px] font-bold mt-0.5 truncate">สมาชิก</span>

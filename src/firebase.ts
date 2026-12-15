@@ -321,11 +321,19 @@ export async function toggleUserAccountStatus(
   }
 }
 
-export async function updateUserProfileData(userId: string, data: Partial<UserAccount>): Promise<{ ok: boolean; message: string }> {
+export async function updateUserProfileData(
+  userId: string,
+  data: Partial<UserAccount>,
+  editorUsername?: string
+): Promise<{ ok: boolean; message: string }> {
   const path = `users/${userId}`;
   try {
     await updateDoc(doc(db, 'users', userId), data);
-    await writeSystemLog(userId, 'EDIT_PROFILE', 'อัปเดตข้อมูลส่วนตัว');
+    if (editorUsername) {
+      await writeSystemLog(editorUsername, 'ADMIN_EDIT_USER', `ผู้ดูแลระบบแก้ไขข้อมูลสมาชิก: ${userId}`);
+    } else {
+      await writeSystemLog(userId, 'EDIT_PROFILE', 'อัปเดตข้อมูลส่วนตัว');
+    }
     return { ok: true, message: 'บันทึกการแก้ไขข้อมูลเรียบร้อยแล้ว' };
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
@@ -356,9 +364,46 @@ export async function deleteUserAccount(userId: string): Promise<{ ok: boolean; 
 export async function resetUserMacAddress(userId: string): Promise<{ ok: boolean; message: string }> {
   const path = `users/${userId}`;
   try {
-    await updateDoc(doc(db, 'users', userId), { registeredMac: '' });
+    await updateDoc(doc(db, 'users', userId), {
+      registeredMac: '',
+      macResetAt: new Date().toISOString()
+    });
     await writeSystemLog('ADMIN', 'RESET_MAC', `รีเซ็ตการผูกอุปกรณ์ Bluetooth MAC Address ของ ${userId}`);
-    return { ok: true, message: 'รีเซ็ต Bluetooth MAC Address สำเร็จ ครูสามารถเข้าสู่ระบบเพื่อจดจำเครื่องใหม่ได้ทันที' };
+    return {
+      ok: true,
+      message: 'รีเซ็ต Bluetooth MAC Address สำเร็จ ระบบจะจดจำ Bluetooth MAC Address ใหม่จากเครื่องเมื่อครูเข้าสู่ระบบครั้งแรก'
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function bindUserBluetoothMac(
+  userId: string,
+  macAddress: string
+): Promise<{ ok: boolean; message: string; existingUser?: { username: string; fullname: string; role: string } }> {
+  const path = `users/${userId}`;
+  try {
+    const cleanMac = (macAddress || '').trim().toUpperCase();
+    if (!cleanMac) {
+      return { ok: false, message: 'ไม่พบรหัส Bluetooth MAC ของอุปกรณ์' };
+    }
+
+    const dupCheck = await checkBluetoothMacRegistered(cleanMac, userId);
+    if (dupCheck.isDuplicate && dupCheck.existingUser?.role !== 'admin') {
+      return {
+        ok: false,
+        existingUser: dupCheck.existingUser,
+        message: `อุปกรณ์นี้ (Bluetooth MAC: ${cleanMac}) ถูกผูกไว้กับบัญชีของ "${dupCheck.existingUser?.fullname || ''}" (@${dupCheck.existingUser?.username || ''}) แล้ว`
+      };
+    }
+
+    await updateDoc(doc(db, 'users', userId), {
+      registeredMac: cleanMac,
+      macBoundAt: new Date().toISOString()
+    });
+    await writeSystemLog(userId, 'BIND_MAC', `จดจำ Bluetooth MAC Address ใหม่จากเครื่อง: ${cleanMac}`);
+    return { ok: true, message: `จดจำ Bluetooth MAC Address (${cleanMac}) เรียบร้อยแล้ว` };
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
